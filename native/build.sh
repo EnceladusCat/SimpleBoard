@@ -7,7 +7,7 @@ APP="$STAGING/简笔白板.app"
 DEST="$(pwd)/outputs/简笔白板.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 test -f assets/AppIcon.icns || bash native/build-icon.sh
-xcrun swiftc native/main.swift native/StyleControls.swift \
+xcrun swiftc native/main.swift native/StyleControls.swift native/RegionColorMatch.swift native/TemporaryInk.swift native/BrushStroke.swift \
   -whole-module-optimization -c -o work/SimpleBoard.o -module-name SimpleBoard \
   -framework AppKit -target arm64-apple-macosx13.0 -O -g \
   -module-cache-path "$(pwd)/work/swift-module-cache"

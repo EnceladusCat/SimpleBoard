@@ -8,7 +8,7 @@
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.9.0</string>
-  <key>CFBundleVersion</key><string>15</string>
+  <key>CFBundleVersion</key><string>21</string>
   <key>NSScreenCaptureUsageDescription</key><string>仅在用户框选配对时读取一次选区以匹配颜色，不持续录制、不保存截图、不上传。</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>

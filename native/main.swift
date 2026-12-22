@@ -2,10 +2,17 @@ import AppKit
 
 // Drawings are session-local. Screen color selection is handled by macOS.
 enum Tool: Int, CaseIterable {
-    case pen, line, rectangle, text, pointer, ruler
-    var title: String { ["画笔", "直线", "方形", "文字", "选择 / 操作", "像素直尺"][rawValue] }
-    var symbol: String { ["pencil.tip", "line.diagonal", "rectangle", "textformat", "cursorarrow", "ruler"][rawValue] }
-    var shortcut: String { ["A", "Q", "W", "T", "V", ""][rawValue] }
+    case pen, line, rectangle, text, pointer, ruler, arrow, number, spotlight
+    var title: String { ["画笔", "直线", "方形", "文字", "选择 / 操作", "像素直尺", "箭头", "编号", "聚光框"][rawValue] }
+    var symbol: String { ["pencil", "line.diagonal", "rectangle", "textformat", "cursorarrow", "ruler", "arrow.up.right", "1.circle", "scope"][rawValue] }
+    var shortcut: String { ["A", "Q", "W", "T", "V", "", "E", "N", "S"][rawValue] }
+}
+
+enum BoardBackground: String, CaseIterable {
+    case white, black
+    var title: String { self == .white ? "白板" : "黑板" }
+    var shortTitle: String { self == .white ? "白" : "黑" }
+    var color: NSColor { self == .white ? .white : .black }
 }
 
 struct RGBValue: Equatable {
@@ -42,40 +49,89 @@ struct Mark {
     var width: CGFloat = 4
     var fontSize: CGFloat = 26
     var color: NSColor = .systemRed
+    var number = 0
+    var brush: BrushStroke?
 
     var attributes: [NSAttributedString.Key: Any] {
         [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
          .foregroundColor: color]
     }
 
+    var numberAttributes: [NSAttributedString.Key: Any] {
+        var light: Double = 0
+        if let rgb = RGBValue(color) {
+            let red = Double(rgb.r) * 0.2126
+            let green = Double(rgb.g) * 0.7152
+            let blue = Double(rgb.b) * 0.0722
+            light = red + green + blue
+        }
+        return [.font: NSFont.monospacedDigitSystemFont(ofSize: max(14, fontSize * 0.65), weight: .semibold),
+                .foregroundColor: light > 160 ? NSColor.black : NSColor.white]
+    }
+
+    static func arrowHead(from start: CGPoint, to end: CGPoint, width: CGFloat) -> [CGPoint]? {
+        let dx = end.x - start.x, dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > 1 else { return nil }
+        let ux = dx / length, uy = dy / length
+        let headLength = min(max(12, width * 3.5), length * 0.55)
+        let halfWidth = headLength * 0.42
+        let base = CGPoint(x: end.x - ux * headLength, y: end.y - uy * headLength)
+        return [end, CGPoint(x: base.x - uy * halfWidth, y: base.y + ux * halfWidth),
+                CGPoint(x: base.x + uy * halfWidth, y: base.y - ux * halfWidth)]
+    }
+
     func draw() {
         guard let first = points.first else { return }
+        if tool == .pen {
+            (brush ?? BrushStroke(points: points, width: width)).draw(color: color)
+            return
+        }
         color.setStroke()
         color.setFill()
         if tool == .text {
             (text as NSString).draw(at: first, withAttributes: attributes)
             return
         }
+        if tool == .number {
+            let label = String(number) as NSString
+            let attrs = numberAttributes
+            let size = label.size(withAttributes: attrs)
+            let diameter = max(28, max(size.width + 14, size.height + 8))
+            let badge = NSBezierPath(ovalIn: NSRect(x: first.x - diameter / 2, y: first.y - diameter / 2,
+                                                    width: diameter, height: diameter))
+            badge.fill()
+            NSColor.white.withAlphaComponent(0.8).setStroke()
+            badge.lineWidth = 1
+            badge.stroke()
+            label.draw(at: CGPoint(x: first.x - size.width / 2, y: first.y - size.height / 2), withAttributes: attrs)
+            return
+        }
         let path = NSBezierPath()
         path.lineWidth = width
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        if tool == .pen {
-            if points.count == 1 {
-                NSBezierPath(ovalIn: NSRect(x: first.x - width / 2, y: first.y - width / 2,
-                                          width: width, height: width)).fill()
-                return
-            }
-            path.move(to: first)
-            for p in points.dropFirst() { path.line(to: p) }
-        } else if let last = points.last {
+        if let last = points.last {
             if tool == .line {
                 path.move(to: first)
                 path.line(to: last)
-            } else {
+            } else if tool == .arrow {
+                guard let head = Self.arrowHead(from: first, to: last, width: width) else { return }
+                let base = CGPoint(x: (head[1].x + head[2].x) / 2, y: (head[1].y + head[2].y) / 2)
+                path.move(to: first)
+                path.line(to: base)
+                path.stroke()
+                let triangle = NSBezierPath()
+                triangle.move(to: head[0])
+                triangle.line(to: head[1])
+                triangle.line(to: head[2])
+                triangle.close()
+                triangle.fill()
+                return
+            } else if tool == .rectangle {
                 path.appendRect(NSRect(x: min(first.x, last.x), y: min(first.y, last.y),
                                        width: abs(last.x - first.x), height: abs(last.y - first.y)))
-            }
+            } else { return }
         }
         path.stroke()
     }
@@ -105,23 +161,41 @@ final class GlassSurface: NSVisualEffectView {
         state = .active
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
-        layer?.cornerRadius = 12
+        let tint = NSView(frame: bounds)
+        tint.autoresizingMask = [.width, .height]
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(srgbRed: 0.045, green: 0.065, blue: 0.09, alpha: 0.54).cgColor
+        addSubview(tint)
+        layer?.cornerCurve = .continuous
+        layer?.cornerRadius = 16
         layer?.masksToBounds = true
         layer?.borderWidth = 0.5
         layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
     }
 }
 
-// Compact native buttons keep a readable name and shortcut alongside each symbol.
+// Native labels remain available for accessibility; the narrow rail shows icons.
 final class PaletteButton: NSButton {
     private let captionLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
     private let symbolView = NSImageView()
-    private var accent: NSColor {
-        effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 1, green: 0.43, blue: 0.47, alpha: 1)
-            : NSColor(srgbRed: 0.90, green: 0.12, blue: 0.16, alpha: 1)
+    static let accent = NSColor(srgbRed: 0.48, green: 0.93, blue: 0.81, alpha: 1)
+    private var hoverArea: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
+    var onHover: ((Bool) -> Void)?
+    var ink: NSColor? { didSet { needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
     }
+    override func mouseEntered(with event: NSEvent) { hovered = true; onHover?(true) }
+    override func mouseExited(with event: NSEvent) { hovered = false; onHover?(false) }
+    override func viewDidHide() { super.viewDidHide(); hovered = false }
 
     var caption = "" { didSet { captionLabel.stringValue = caption } }
     var keyHint = "" {
@@ -131,10 +205,29 @@ final class PaletteButton: NSButton {
         }
     }
     private var hintWidth: NSLayoutConstraint?
+    private var captionLayout: [NSLayoutConstraint] = []
+    private var iconCenter: NSLayoutConstraint?
+    var iconOnly = false {
+        didSet {
+            captionLabel.isHidden = iconOnly
+            hintLabel.isHidden = iconOnly
+            if iconOnly {
+                NSLayoutConstraint.deactivate(captionLayout)
+                iconCenter?.isActive = true
+            } else {
+                iconCenter?.isActive = false
+                NSLayoutConstraint.activate(captionLayout)
+            }
+            invalidateIntrinsicContentSize()
+        }
+    }
+    override var intrinsicContentSize: NSSize {
+        iconOnly ? NSSize(width: 28, height: 28) : super.intrinsicContentSize
+    }
     var symbolName = "" {
         didSet {
             symbolView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+                .withSymbolConfiguration(.init(pointSize: 16, weight: .semibold))
         }
     }
     var destructive = false { didSet { updateAppearance() } }
@@ -166,24 +259,28 @@ final class PaletteButton: NSButton {
         }
         hintWidth = hintLabel.widthAnchor.constraint(equalToConstant: keyHint.isEmpty ? 0 : 38)
         NSLayoutConstraint.activate([
+            symbolView.widthAnchor.constraint(equalToConstant: 19),
+            symbolView.heightAnchor.constraint(equalToConstant: 19)
+        ])
+        iconCenter = symbolView.centerXAnchor.constraint(equalTo: centerXAnchor)
+        captionLayout = [
             symbolView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            symbolView.widthAnchor.constraint(equalToConstant: 16),
-            symbolView.heightAnchor.constraint(equalToConstant: 16),
             captionLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 32),
             captionLabel.trailingAnchor.constraint(lessThanOrEqualTo: hintLabel.leadingAnchor, constant: -2),
             hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             hintWidth!
-        ])
+        ]
+        NSLayoutConstraint.activate(captionLayout)
         updateAppearance()
     }
 
     private func updateAppearance() {
         let active = showsSelection && state == .on
         let color: NSColor = !isEnabled ? .disabledControlTextColor :
-            (active || destructive ? accent : .labelColor)
+            (active ? NSColor(srgbRed: 0.03, green: 0.18, blue: 0.16, alpha: 1) : .labelColor)
         captionLabel.textColor = color
         hintLabel.textColor = !isEnabled ? .disabledControlTextColor :
-            (active ? accent : .secondaryLabelColor)
+            (active ? Self.accent : .secondaryLabelColor)
         symbolView.contentTintColor = color
         needsDisplay = true
     }
@@ -200,10 +297,72 @@ final class PaletteButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let active = showsSelection && state == .on
-        if active || isHighlighted {
-            (active ? accent.withAlphaComponent(0.16) : NSColor.labelColor.withAlphaComponent(0.08)).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6).fill()
+        if active || isHighlighted || (hovered && isEnabled) {
+            let bg: NSColor = active ? Self.accent : (destructive ? .systemRed : .white)
+            bg.withAlphaComponent(active ? (isHighlighted ? 0.75 : 1) : (isHighlighted ? 0.22 : 0.12)).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8).fill()
         }
+        if let ink {
+            let dot = NSBezierPath(ovalIn: NSRect(x: bounds.maxX - 9, y: 1, width: 8, height: 8))
+            ink.setFill()
+            dot.fill()
+            NSColor.white.withAlphaComponent(0.6).setStroke()
+            dot.stroke()
+        }
+    }
+}
+
+final class FloatingEntryButton: NSButton {
+    var visibleFrames: () -> [NSRect] = { NSScreen.screens.map(\.visibleFrame) }
+    var didDrag: ((NSPoint) -> Void)?
+    private var press: (pointer: NSPoint, origin: NSPoint)?
+    private var dragging = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let window else { return }
+        press = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+        dragging = false
+        highlight(true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let press, let window else { return }
+        let pointer = window.convertPoint(toScreen: event.locationInWindow)
+        let dx = pointer.x - press.pointer.x, dy = pointer.y - press.pointer.y
+        guard dragging || hypot(dx, dy) >= 4 else { return }
+        if !dragging {
+            dragging = true
+            highlight(false)
+        }
+        let desired = NSPoint(x: press.origin.x + dx, y: press.origin.y + dy)
+        let origin = Self.reachableOrigin(desired, size: window.frame.size, in: visibleFrames())
+        window.setFrameOrigin(origin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard press != nil else { return }
+        if dragging { mouseDragged(with: event) }
+        let wasDragging = dragging
+        press = nil
+        dragging = false
+        highlight(false)
+        if wasDragging, let window { didDrag?(window.frame.origin) }
+        else if bounds.contains(convert(event.locationInWindow, from: nil)) { performClick(nil) }
+    }
+
+    static func reachableOrigin(_ desired: NSPoint, size: NSSize, in frames: [NSRect]) -> NSPoint {
+        // Pick the screen nearest the icon's center, then keep the full icon visible.
+        let center = NSPoint(x: desired.x + size.width / 2, y: desired.y + size.height / 2)
+        func distance(to frame: NSRect) -> CGFloat {
+            let dx = max(frame.minX - center.x, 0, center.x - frame.maxX)
+            let dy = max(frame.minY - center.y, 0, center.y - frame.maxY)
+            return hypot(dx, dy)
+        }
+        guard let frame = frames.min(by: { distance(to: $0) < distance(to: $1) }) else { return desired }
+        return NSPoint(x: max(frame.minX, min(desired.x, frame.maxX - size.width)),
+                       y: max(frame.minY, min(desired.y, frame.maxY - size.height)))
     }
 }
 
@@ -222,15 +381,27 @@ final class Canvas: NSView {
     var tool: Tool = .pen {
         didSet {
             window?.invalidateCursorRects(for: self)
-            if oldValue != tool { draft = nil; clearMeasurement() }
+            if oldValue != tool { draft = nil; finishTemporaryStroke(); cancelSpotlightDrag(); clearMeasurement() }
         }
     }
     var whiteboard = true { didSet { needsDisplay = true } }
+    var boardBackground: BoardBackground = .white { didSet { needsDisplay = true } }
+    var penMode: PenMode = .permanent {
+        didSet { if oldValue != penMode { finishTemporaryStroke() } }
+    }
+    var inkClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private(set) var temporaryInk: TemporaryInkView?
+    private(set) var temporaryStrokeActive = false
     var lineWidth: CGFloat = 4
     var fontSize: CGFloat = 26
     var strokeColor = NSColor(srgbRed: 0.90, green: 0.12, blue: 0.16, alpha: 1)
     var measurement: PixelMeasurement?
     var measuring = false
+    var spotlight: CGRect?
+    private var spotlightStart: CGPoint?
+    private var previousSpotlight: CGRect?
+    var isSpotlightDragging: Bool { spotlightStart != nil }
+    var nextNumber: Int { (marks.filter { $0.tool == .number }.map(\.number).max() ?? 0) + 1 }
     var measurementChanged: ((String) -> Void)?
     private let measurementLabel = NSTextField(wrappingLabelWithString: "")
     var marks: [Mark] = []
@@ -242,6 +413,13 @@ final class Canvas: NSView {
     var editingPoint: CGPoint?
     var changed: (() -> Void)?
     var say: ((String) -> Void)?
+    var textInk = NSColor(srgbRed: 0.90, green: 0.12, blue: 0.16, alpha: 1) {
+        didSet {
+            editor?.textColor = textInk
+            editor?.insertionPointColor = textInk
+            editorFrame?.layer?.borderColor = textInk.cgColor
+        }
+    }
     let red = NSColor(srgbRed: 0.90, green: 0.12, blue: 0.16, alpha: 1)
 
     override var isFlipped: Bool { true }
@@ -250,10 +428,21 @@ final class Canvas: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         // A nearly transparent fill keeps the desktop visible while accepting drawing clicks.
-        (whiteboard ? NSColor.white : NSColor.black.withAlphaComponent(0.002)).setFill()
+        (whiteboard ? boardBackground.color : NSColor.black.withAlphaComponent(0.002)).setFill()
         bounds.fill()
         for mark in marks { mark.draw() }
         draft?.draw()
+        if let rect = spotlight, !rect.isEmpty {
+            let mask = NSBezierPath(rect: bounds)
+            mask.appendRect(rect)
+            mask.windingRule = .evenOdd
+            NSColor.black.withAlphaComponent(0.62).setFill()
+            mask.fill()
+            NSColor.white.withAlphaComponent(0.85).setStroke()
+            let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
+            border.lineWidth = 1
+            border.stroke()
+        }
         if let m = measurement {
             let line = NSBezierPath()
             line.move(to: m.start)
@@ -276,6 +465,51 @@ final class Canvas: NSView {
         measurement = nil
         measuring = false
         measurementLabel.removeFromSuperview()
+        needsDisplay = true
+    }
+
+    private func beginTemporaryStroke(at point: CGPoint) {
+        if temporaryInk == nil {
+            let ink = TemporaryInkView(frame: bounds)
+            ink.autoresizingMask = [.width, .height]
+            ink.clock = { [weak self] in self?.inkClock() ?? ProcessInfo.processInfo.systemUptime }
+            addSubview(ink, positioned: .below, relativeTo: subviews.first)
+            temporaryInk = ink
+        }
+        temporaryStrokeActive = true
+        temporaryInk?.begin(at: point, color: strokeColor, width: lineWidth)
+    }
+
+    func finishTemporaryStroke() {
+        guard temporaryStrokeActive else { return }
+        temporaryStrokeActive = false
+        temporaryInk?.end()
+    }
+
+    func clearTemporaryInk() {
+        temporaryStrokeActive = false
+        temporaryInk?.clear()
+    }
+
+    func clearSpotlight() {
+        spotlight = nil
+        spotlightStart = nil
+        previousSpotlight = nil
+        needsDisplay = true
+    }
+
+    func cancelSpotlightDrag() {
+        guard spotlightStart != nil else { return }
+        spotlight = previousSpotlight
+        spotlightStart = nil
+        previousSpotlight = nil
+        needsDisplay = true
+    }
+
+    func moveSpotlight(to point: CGPoint) {
+        guard let start = spotlightStart else { return }
+        spotlight = CGRect(x: min(start.x, point.x), y: min(start.y, point.y),
+                           width: abs(point.x - start.x), height: abs(point.y - start.y)).intersection(bounds)
         needsDisplay = true
     }
 
@@ -342,15 +576,17 @@ final class Canvas: NSView {
         update()
     }
 
-    func clear() {
-        cancelText()
+    @discardableResult func clear() -> Bool {
+        commitText()
+        clearTemporaryInk()
         clearMeasurement()
+        clearSpotlight()
         draft = nil
-        guard !marks.isEmpty else { return }
+        guard !marks.isEmpty else { return false }
         checkpoint()
         marks.removeAll()
         update()
-        say?("已清空 · ⌘Z 可撤销")
+        return true
     }
 
     func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
@@ -359,6 +595,20 @@ final class Canvas: NSView {
         window?.makeFirstResponder(self)
         if editor != nil { commitText() }
         if tool == .pointer { return }
+        if tool == .pen && penMode == .temporary {
+            beginTemporaryStroke(at: point(event))
+            return
+        }
+        if tool == .spotlight {
+            previousSpotlight = spotlight
+            spotlightStart = point(event)
+            return
+        }
+        if tool == .number {
+            append(Mark(tool: .number, points: [point(event)], fontSize: fontSize,
+                        color: strokeColor, number: nextNumber))
+            return
+        }
         if tool == .ruler {
             let p = point(event)
             measurement = PixelMeasurement(start: p, end: p, scale: window?.backingScaleFactor ?? 1)
@@ -370,34 +620,43 @@ final class Canvas: NSView {
             beginText(at: point(event))
             return
         }
-        draft = Mark(tool: tool, points: [point(event)], width: lineWidth, color: strokeColor)
+        let p = point(event)
+        draft = Mark(tool: tool, points: [p], width: lineWidth, color: strokeColor,
+                     brush: tool == .pen ? BrushStroke(point: p, time: inkClock(), width: lineWidth) : nil)
         needsDisplay = true
     }
 
     func moveDraft(_ event: NSEvent) {
+        if temporaryStrokeActive { temporaryInk?.append(point(event)); return }
+        if tool == .spotlight { moveSpotlight(to: point(event)); return }
         if tool == .ruler {
             if measuring { updateMeasurement(to: point(event)) }
             return
         }
+        if draft?.tool == .pen {
+            let p = point(event)
+            if let last = draft?.points.last, hypot(p.x - last.x, p.y - last.y) >= 0.25 {
+                draft?.points.append(p)
+                draft?.brush?.append(p, at: inkClock())
+            }
+            needsDisplay = true
+            return
+        }
         guard var shape = draft, let first = shape.points.first else { return }
         var p = point(event)
-        if shape.tool == .pen {
-            shape.points.append(p)
-        } else {
-            if event.modifierFlags.contains(.shift) {
-                let dx = p.x - first.x, dy = p.y - first.y
-                if shape.tool == .rectangle {
-                    let side = max(abs(dx), abs(dy))
-                    p = CGPoint(x: first.x + (dx < 0 ? -side : side),
-                                y: first.y + (dy < 0 ? -side : side))
-                } else {
-                    let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
-                    let length = hypot(dx, dy)
-                    p = CGPoint(x: first.x + cos(angle) * length, y: first.y + sin(angle) * length)
-                }
+        if event.modifierFlags.contains(.shift) {
+            let dx = p.x - first.x, dy = p.y - first.y
+            if shape.tool == .rectangle {
+                let side = max(abs(dx), abs(dy))
+                p = CGPoint(x: first.x + (dx < 0 ? -side : side),
+                            y: first.y + (dy < 0 ? -side : side))
+            } else {
+                let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
+                let length = hypot(dx, dy)
+                p = CGPoint(x: first.x + cos(angle) * length, y: first.y + sin(angle) * length)
             }
-            shape.points = [first, p]
         }
+        shape.points = [first, p]
         draft = shape
         needsDisplay = true
     }
@@ -405,6 +664,22 @@ final class Canvas: NSView {
     override func mouseDragged(with event: NSEvent) { moveDraft(event) }
 
     override func mouseUp(with event: NSEvent) {
+        if temporaryStrokeActive {
+            temporaryInk?.append(point(event))
+            finishTemporaryStroke()
+            return
+        }
+        if tool == .spotlight {
+            guard spotlightStart != nil else { return }
+            moveSpotlight(to: point(event))
+            if let spotlight, spotlight.width >= 6, spotlight.height >= 6 {
+                spotlightStart = nil
+                previousSpotlight = nil
+                update()
+                say?("聚光框 · V 操作页面 · Esc 关闭")
+            } else { cancelSpotlightDrag() }
+            return
+        }
         if tool == .ruler {
             if measuring { updateMeasurement(to: point(event)) }
             measuring = false
@@ -412,6 +687,7 @@ final class Canvas: NSView {
         }
         guard draft != nil else { return }
         moveDraft(event)
+        draft?.brush?.finish()
         if let shape = draft, let first = shape.points.first, let last = shape.points.last {
             let length = hypot(last.x - first.x, last.y - first.y)
             if shape.tool == .pen || length > 1 { append(shape) }
@@ -430,14 +706,14 @@ final class Canvas: NSView {
         frame.wantsLayer = true
         frame.layer?.backgroundColor = NSColor.clear.cgColor
         frame.layer?.borderWidth = 2
-        frame.layer?.borderColor = red.cgColor
+        frame.layer?.borderColor = textInk.cgColor
         frame.layer?.cornerRadius = 8
         let input = TextEditor(frame: NSRect(x: 8, y: 33, width: width - 16, height: height - 42))
         input.isRichText = false
         input.allowsUndo = true
         input.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        input.textColor = red
-        input.insertionPointColor = red
+        input.textColor = textInk
+        input.insertionPointColor = textInk
         input.drawsBackground = false
         input.backgroundColor = .clear
         input.isAutomaticQuoteSubstitutionEnabled = false
@@ -448,7 +724,7 @@ final class Canvas: NSView {
         input.textContainer?.widthTracksTextView = true
         input.textContainerInset = .zero
         input.textContainer?.lineFragmentPadding = 0
-        input.setAccessibilityLabel("输入红色等宽文字")
+        input.setAccessibilityLabel("输入等宽文字")
         let finish = NSButton(title: "完成 ⌘↩", target: self, action: #selector(finishEditing))
         finish.bezelStyle = .rounded
         finish.frame = NSRect(x: width - 108, y: 3, width: 100, height: 28)
@@ -476,7 +752,7 @@ final class Canvas: NSView {
         let text = input.string
         cancelText()
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            append(Mark(tool: .text, points: [p], text: text, fontSize: fontSize, color: red))
+            append(Mark(tool: .text, points: [p], text: text, fontSize: fontSize, color: textInk))
         }
     }
 
@@ -498,13 +774,13 @@ final class Canvas: NSView {
         let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
                       .replacingOccurrences(of: "\r", with: "\n")
         let location = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-        let mark = Mark(tool: .text, points: [], text: text, fontSize: fontSize, color: red)
+        let mark = Mark(tool: .text, points: [], text: text, fontSize: fontSize, color: textInk)
         let size = (text as NSString).size(withAttributes: mark.attributes)
         let x = max(12, min(location.x, bounds.width - min(size.width, bounds.width - 24) - 12))
         let y = max(12, min(location.y, bounds.height - min(size.height, bounds.height - 24) - 12))
         append(Mark(tool: .text, points: [CGPoint(x: x, y: y)], text: text,
-                    fontSize: fontSize, color: red))
-        say?("已粘贴红色等宽文字 · ⌘Z 撤销")
+                    fontSize: fontSize, color: textInk))
+        say?("已粘贴等宽文字 · ⌘Z 撤销")
     }
 }
 
@@ -513,6 +789,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var palette: NSPanel!
     var canvas: Canvas!
     var mode: NSSegmentedControl!
+    var boardBackgroundPicker: NSPopUpButton!
+    var penModePicker: NSSegmentedControl!
+    var styleDefaults = UserDefaults.standard
     var toolButtons: [NSButton] = []
     var status: NSTextField!
     var undoButton: NSButton!
@@ -531,6 +810,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var advancedToggle: NSButton!
     var toolsToggle: NSButton!
     var sampleRow: NSStackView!
+    var matchButton: NSButton!
+    var matchMessage: NSTextField!
+    var permissionControls: NSStackView!
+    let regionMatch = RegionColorMatch()
+    var textChip: ColorChipButton!
     var colorPreview: ColorChipButton!
     var presetButtons: [ColorChipButton] = []
     var presetColors: [NSColor] { [canvas.red, .systemBlue, .systemGreen, .black, .white] }
@@ -539,8 +823,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     var widthSlider: NSSlider!
     var widthValue: NSTextField!
     var strokePreview: StrokePreview!
-    var styleUndo: NSButton!
-    var styleRedo: NSButton!
     var helpPanel: NSPanel!
     var sampledColor: NSColor?
     var sampledRGB: RGBValue?
@@ -626,7 +908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         menu.addItem(editItem)
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "视图")
-        viewMenu.addItem(withTitle: "切换白板 / 透明模式", action: #selector(toggleMode), keyEquivalent: "b")
+        viewMenu.addItem(withTitle: "切换画板 / 透明模式", action: #selector(toggleMode), keyEquivalent: "b")
         viewMenu.addItem(withTitle: "显示工具面板", action: #selector(showPalette), keyEquivalent: ",")
         viewMenu.addItem(withTitle: "帮助与快捷键", action: #selector(showHelp), keyEquivalent: "/")
         viewItem.submenu = viewMenu
@@ -643,7 +925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let menu = NSMenu()
         for (title, action) in [("展开工具条", #selector(expand)),
                                 ("收起（保留批注）", #selector(collapse)),
-                                ("显示边缘入口", #selector(toggleEdgeEntry(_:)))] {
+                                ("显示悬浮图标", #selector(toggleEdgeEntry(_:)))] {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
             entry.target = self
             if action == #selector(toggleEdgeEntry(_:)) { entry.state = edgeEntryEnabled ? .on : .off }
@@ -662,9 +944,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func makeEdgeEntry(visibleFrame: NSRect) {
-        let frame = NSRect(x: visibleFrame.minX + 3, y: visibleFrame.midY - 26, width: 28, height: 52)
+        let frame = NSRect(origin: edgeEntryOrigin(visibleFrame: visibleFrame), size: NSSize(width: 28, height: 52))
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = "简笔白板 · 边缘入口"
+        panel.title = "简笔白板 · 悬浮图标"
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
@@ -675,16 +957,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.hasShadow = true
         let root = GlassSurface(frame: NSRect(origin: .zero, size: frame.size))
         panel.contentView = root
-        let button = NSButton(image: NSImage(systemSymbolName: "pencil.tip", accessibilityDescription: "展开简笔白板")!,
-                              target: self, action: #selector(expand))
-        button.frame = root.bounds
+        let button = FloatingEntryButton(frame: root.bounds)
+        button.image = NSImage(systemSymbolName: "pencil.tip", accessibilityDescription: "展开简笔白板")
+        button.imagePosition = .imageOnly
+        button.target = self
+        button.action = #selector(expand)
         button.autoresizingMask = [.width, .height]
         button.isBordered = false
         button.contentTintColor = .white
-        button.toolTip = "展开批注工具；收起时保留内容"
+        button.toolTip = "单击展开批注工具，拖动移动图标"
         button.setAccessibilityLabel("展开简笔白板")
+        button.setAccessibilityHelp("单击展开，拖动移动图标")
+        button.didDrag = { [weak self] origin in
+            self?.styleDefaults.set([Double(origin.x), Double(origin.y)], forKey: "floatingEntryPosition")
+        }
         root.addSubview(button)
         edgePanel = panel
+    }
+
+    func edgeEntryOrigin(visibleFrame: NSRect, screens: [NSRect] = NSScreen.screens.map(\.visibleFrame)) -> NSPoint {
+        let fallback = NSPoint(x: visibleFrame.minX + 3, y: visibleFrame.midY - 26)
+        guard let coordinates = styleDefaults.array(forKey: "floatingEntryPosition") as? [Double],
+              coordinates.count == 2, coordinates.allSatisfy(\.isFinite) else { return fallback }
+        let desired = NSPoint(x: coordinates[0], y: coordinates[1])
+        return FloatingEntryButton.reachableOrigin(desired, size: NSSize(width: 28, height: 52),
+                                                   in: screens.isEmpty ? [visibleFrame] : screens)
     }
 
     func updateEdgeEntry() {
@@ -700,8 +997,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func expand() {
+        if regionMatch.active { regionMatch.resume(); return }
         guard !isSampling else { return }
         rememberPreviousApplication()
+        guard isCollapsed else {
+            if canvas.whiteboard || canvas.tool != .pointer { focusCanvas() }
+            keepPaletteVisible()
+            return
+        }
+        if let screen = (edgePanel?.isVisible == true ? edgePanel?.screen : nil) ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
+            drawingWindow.setFrame(screen.visibleFrame, display: true)
+            placePalette(in: screen.visibleFrame)
+        }
         isCollapsed = false
         updateEdgeEntry()
         // Expanding is not entering drawing mode. In desktop mode all clicks
@@ -714,11 +1021,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func collapse() {
+        if regionMatch.active { regionMatch.finish(notify: false); isSampling = false }
         guard !isSampling else { return }
         // Set state first so focus/window notifications cannot resurrect the canvas.
         isCollapsed = true
         canvas.commitText()
         canvas.draft = nil
+        canvas.cancelSpotlightDrag()
         canvas.clearMeasurement()
         canvas.tool = .pointer
         stylePopover.performClose(nil)
@@ -732,12 +1041,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         returnToPreviousApplication()
     }
 
+    static let fontSizes: [CGFloat] = [18, 26, 36, 48, 64]
+
+    func restoreStyles() {
+        let width = styleDefaults.integer(forKey: "inkWidth")
+        if (1...12).contains(width) { canvas.lineWidth = CGFloat(width) }
+        let size = CGFloat(styleDefaults.integer(forKey: "textSize"))
+        if Self.fontSizes.contains(size) { canvas.fontSize = size }
+        func savedColor(_ key: String) -> NSColor? {
+            guard let rgb = styleDefaults.array(forKey: key) as? [Int], rgb.count == 3,
+                  rgb.allSatisfy({ (0...255).contains($0) }) else { return nil }
+            return NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                           blue: CGFloat(rgb[2])/255, alpha: 1)
+        }
+        canvas.strokeColor = savedColor("inkRGB") ?? canvas.red
+        canvas.textInk = savedColor("textRGB") ?? canvas.red
+    }
+
+    func placePalette(in frame: NSRect) {
+        let size = palette.frame.size
+        var origin = NSPoint(x: frame.minX + 16, y: frame.maxY - size.height - 20)
+        if let offset = styleDefaults.array(forKey: "paletteOffset") as? [Double],
+           offset.count == 2, offset.allSatisfy(\.isFinite) {
+            origin = NSPoint(x: frame.minX + offset[0], y: frame.maxY - size.height - offset[1])
+        }
+        palette.setFrameOrigin(FloatingEntryButton.reachableOrigin(origin, size: size, in: [frame]))
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === palette,
+              panel.isVisible, !isCollapsed, let frame = panel.screen?.visibleFrame else { return }
+        styleDefaults.set([Double(panel.frame.minX - frame.minX), Double(frame.maxY - panel.frame.maxY)], forKey: "paletteOffset")
+    }
+
     func makePalette(visibleFrame: NSRect) {
-        let size = NSSize(width: 144, height: 460)
+        restoreStyles()
+        loadBoardBackground()
+        canvas.penMode = PenMode(rawValue: styleDefaults.string(forKey: "penMode") ?? "") ?? .permanent
+        let size = NSSize(width: 76, height: 312)
         let frame = NSRect(x: visibleFrame.minX + 16,
                            y: visibleFrame.maxY - size.height - 20,
                            width: size.width, height: size.height)
-        palette = NSPanel(contentRect: frame, styleMask: [.titled, .utilityWindow, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
+        palette = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         palette.title = "简笔白板"
         palette.appearance = NSAppearance(named: .darkAqua)
         palette.titlebarAppearsTransparent = true
@@ -750,43 +1095,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         palette.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         palette.hidesOnDeactivate = false
         palette.isReleasedWhenClosed = false
+        palette.isMovableByWindowBackground = true
         let root = GlassSurface(frame: NSRect(origin: .zero, size: size))
         palette.contentView = root
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 6
+        stack.spacing = 5
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 10)
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 6)
         ])
-        mode = NSSegmentedControl(labels: ["白板", "透明"], trackingMode: .selectOne,
+        let grip = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: nil)!)
+        grip.contentTintColor = .tertiaryLabelColor
+        grip.imageScaling = .scaleProportionallyDown
+        grip.toolTip = "拖动此处移动工具条"
+        addWide(grip, to: stack, height: 10)
+        mode = NSSegmentedControl(labels: [canvas.boardBackground.shortTitle, "透"], trackingMode: .selectOne,
                                   target: self, action: #selector(changeMode))
         mode.controlSize = .small
         mode.segmentDistribution = .fillEqually
+        mode.setWidth(28, forSegment: 0)
+        mode.setWidth(28, forSegment: 1)
         mode.selectedSegment = canvas.whiteboard ? 0 : 1
-        mode.setAccessibilityLabel("画布模式：白板或透明")
-        mode.toolTip = "白板：白色背景；透明：在桌面上批注，选择 V 可操作其他应用。"
-        addWide(mode, to: stack, height: 26)
+        syncBoardBackgroundControls()
+        addWide(mode, to: stack, height: 24)
 
         let toolStack = NSStackView()
         toolStack.orientation = .vertical
-        toolStack.spacing = 3
-        for tool in [Tool.pointer, .pen, .line, .rectangle, .text] {
-            let button = compactButton(tool == .pointer ? "选择" : tool.title,
+        toolStack.spacing = 4
+        for tools in [[Tool.pointer, .pen], [.line, .arrow], [.rectangle, .number], [.text, .spotlight]] {
+            let row = NSStackView()
+            row.distribution = .fillEqually
+            row.spacing = 4
+            for tool in tools {
+                let button = compactButton(tool == .pointer ? "选择" : tool.title,
                                        symbol: tool.symbol, key: tool.shortcut,
                                        action: #selector(changeTool(_:)))
-            button.tag = tool.rawValue
-            button.setButtonType(.toggle)
-            button.showsSelection = true
-            button.setAccessibilityLabel(tool.title + " " + tool.shortcut)
-            button.toolTip = tool == .pointer ? "选择 / 操作（V）：透明模式下点击穿透至其他应用" :
-                "\(tool.title)（\(tool.shortcut)）"
-            toolButtons.append(button)
-            addWide(button, to: toolStack, height: 30)
+                button.iconOnly = true
+                button.tag = tool.rawValue
+                button.setButtonType(.toggle)
+                button.showsSelection = true
+                button.setAccessibilityLabel(tool.title + " " + tool.shortcut)
+                button.toolTip = tool == .pointer ? "选择 / 操作（V）：透明模式下点击穿透至其他应用" :
+                    tool == .spotlight ? "聚光框（S）：拖动框选；V 操作页面，Esc 关闭聚光" :
+                    "\(tool.title)（\(tool.shortcut)）"
+                toolButtons.append(button)
+                row.addArrangedSubview(button)
+            }
+            addWide(row, to: toolStack, height: 30)
         }
         addWide(toolStack, to: stack)
         addSeparator(to: stack)
@@ -795,45 +1155,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         actions.orientation = .horizontal
         actions.distribution = .fillEqually
         actions.spacing = 4
-        undoButton = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "撤销")!,
-                              target: self, action: #selector(undoDrawing))
-        redoButton = NSButton(image: NSImage(systemSymbolName: "arrow.uturn.forward", accessibilityDescription: "重做")!,
-                              target: self, action: #selector(redoDrawing))
+        undoButton = compactButton("撤销", symbol: "arrow.uturn.backward", action: #selector(undoDrawing))
+        redoButton = compactButton("重做", symbol: "arrow.uturn.forward", action: #selector(redoDrawing))
         for (button, label) in [(undoButton!, "撤销（⌘Z）"), (redoButton!, "重做（⌘⇧Z）")] {
-            button.bezelStyle = .recessed
-            button.imagePosition = .imageOnly
+            (button as? PaletteButton)?.iconOnly = true
             button.setAccessibilityLabel(label)
             button.toolTip = label
             actions.addArrangedSubview(button)
         }
         addWide(actions, to: stack, height: 26)
         let paste = compactButton("贴文字", symbol: "doc.on.clipboard", key: "Z", action: #selector(pasteText))
-        paste.toolTip = "贴文字（Z）：在鼠标位置粘贴红色等宽文字"
-        addWide(paste, to: stack, height: 30)
+        paste.toolTip = "贴文字（Z）：在鼠标位置粘贴等宽文字"
+        paste.iconOnly = true
         let clear = compactButton("清空", symbol: "trash", key: "C", action: #selector(clearDrawing))
-        clear.toolTip = "清空画布（C），不退出；⌘Z 可以恢复"
+        clear.toolTip = "清空画布（C），保留当前工具，⌘Z 恢复永久批注"
         clear.setAccessibilityLabel("清空画布 C，不退出")
-        addWide(clear, to: stack, height: 30)
+        clear.iconOnly = true
+        clear.destructive = true
+        let editRow = NSStackView(views: [paste, clear])
+        editRow.distribution = .fillEqually
+        editRow.spacing = 4
+        addWide(editRow, to: stack, height: 28)
 
-        styleButton = compactButton("样式和工具", symbol: "slider.horizontal.3",
+        styleButton = compactButton("样式和工具", symbol: "paintpalette",
                                     action: #selector(showStyles))
         styleButton.setAccessibilityLabel("样式和工具：颜色、线宽、字号、像素直尺、屏幕取色")
-        addWide(styleButton, to: stack, height: 30)
+        styleButton.iconOnly = true
+        styleButton.toolTip = "样式和工具：颜色、粗细、字号、直尺和吸色"
         makeStylePopover()
-        addSeparator(to: stack)
-        let hide = compactButton("收起", symbol: "chevron.left", action: #selector(collapse))
-        hide.toolTip = "隐藏工具条和批注，保留内容；点击边缘入口恢复。退出请用菜单栏，或前台按 X。"
+        let hide = compactButton("收起", symbol: "chevron.up", action: #selector(collapse))
+        hide.toolTip = "隐藏工具条和批注，保留内容；单击悬浮图标恢复。退出请用菜单栏，或前台按 X。"
         hide.setAccessibilityLabel("收起，保留批注")
-        addWide(hide, to: stack, height: 30)
-        status = NSTextField(wrappingLabelWithString: "白板 · 画笔")
-        status.font = .systemFont(ofSize: 11)
-        status.textColor = .secondaryLabelColor
-        status.maximumNumberOfLines = 2
+        hide.iconOnly = true
+        let moreRow = NSStackView(views: [styleButton!, hide])
+        moreRow.distribution = .fillEqually
+        moreRow.spacing = 4
+        addWide(moreRow, to: stack, height: 28)
+        status = NSTextField(labelWithString: "选择")
+        status.font = .systemFont(ofSize: 10, weight: .medium)
+        status.textColor = PaletteButton.accent
         status.alignment = .center
-        addWide(status, to: stack, height: 30)
+        addWide(status, to: stack, height: 14)
         root.layoutSubtreeIfNeeded()
-        palette.setContentSize(NSSize(width: size.width, height: stack.fittingSize.height + 20))
-        palette.setFrameTopLeftPoint(NSPoint(x: frame.minX, y: visibleFrame.maxY - 20))
+        palette.setContentSize(NSSize(width: size.width, height: stack.fittingSize.height + 12))
+        placePalette(in: visibleFrame)
+        palette.delegate = self
         updateWindowLevels()
         updateButtons()
     }
@@ -841,6 +1207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func compactButton(_ caption: String, symbol: String, key: String = "",
                        action: Selector) -> PaletteButton {
         let button = PaletteButton(title: caption, target: self, action: action)
+        button.onHover = { [weak self] inside in
+            guard let self, let status = self.status else { return }
+            self.statusReset?.cancel()
+            let label = caption == "样式和工具" ? "样式" : caption
+            status.stringValue = inside ? label + (key.isEmpty ? "" : "  " + key) : self.shortToolStatus
+        }
         button.caption = caption
         button.symbolName = symbol
         button.keyHint = key
@@ -858,24 +1230,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     func makeStylePopover() {
         let controller = NSViewController()
-        controller.view = GlassSurface(frame: NSRect(x: 0, y: 0, width: 300, height: 320))
+        controller.view = GlassSurface(frame: NSRect(x: 0, y: 0, width: 264, height: 270))
         let stack = NSStackView()
         styleStack = stack
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 16
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         controller.view.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -18),
-            stack.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 18)
+            stack.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 12)
         ])
         let header = NSStackView()
+        header.spacing = 6
         let heading = NSTextField(labelWithString: "样式和工具")
         heading.font = .systemFont(ofSize: 14, weight: .semibold)
         header.addArrangedSubview(heading)
         header.addArrangedSubview(NSView())
+        boardBackgroundPicker = NSPopUpButton()
+        boardBackgroundPicker.addItems(withTitles: BoardBackground.allCases.map(\.title))
+        boardBackgroundPicker.controlSize = .small
+        boardBackgroundPicker.target = self
+        boardBackgroundPicker.action = #selector(changeBoardBackground(_:))
+        boardBackgroundPicker.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        boardBackgroundPicker.setAccessibilityLabel("白板底色：白板或黑板")
+        boardBackgroundPicker.toolTip = "白板模式的背景颜色；透明模式保持透明，设置会自动记住。"
+        header.addArrangedSubview(boardBackgroundPicker)
         let help = NSButton(image: NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: "帮助")!,
                             target: self, action: #selector(showHelp))
         help.isBordered = false
@@ -884,16 +1266,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         header.addArrangedSubview(help)
         addWide(header, to: stack, height: 24)
 
+        penModePicker = NSSegmentedControl(labels: ["永久画笔", "临时 · 5 秒"], trackingMode: .selectOne,
+                                           target: self, action: #selector(changePenMode(_:)))
+        penModePicker.segmentStyle = .texturedRounded
+        penModePicker.segmentDistribution = .fillEqually
+        penModePicker.selectedSegment = canvas.penMode == .permanent ? 0 : 1
+        penModePicker.setAccessibilityLabel("画笔模式")
+        penModePicker.toolTip = "临时画笔逐段淡出，每段最多保留 5 秒"
+        addWide(penModePicker, to: stack, height: 28)
+
         let colors = NSStackView()
         colors.spacing = 7
         colors.addArrangedSubview(NSTextField(labelWithString: "颜色"))
         colorPreview = ColorChipButton(title: "", target: self, action: #selector(openColorPanel))
+        colorPreview.isCustom = true
         colorPreview.color = canvas.strokeColor
         colorPreview.setAccessibilityLabel("当前画笔颜色；点击打开调色盘")
         colorPreview.toolTip = "选择画笔颜色，不改变已有笔迹或文字"
-        colorPreview.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        colorPreview.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        colors.addArrangedSubview(colorPreview)
+        colorPreview.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        colorPreview.heightAnchor.constraint(equalToConstant: 30).isActive = true
         colors.addArrangedSubview(NSView())
         for (index, name) in ["红", "蓝", "绿", "黑", "白"].enumerated() {
             let button = ColorChipButton(title: "", target: self, action: #selector(selectPreset(_:)))
@@ -901,14 +1292,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             button.color = presetColors[index]
             button.toolTip = name
             button.setAccessibilityLabel("画笔颜色：" + name)
-            button.widthAnchor.constraint(equalToConstant: 25).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 25).isActive = true
+            button.widthAnchor.constraint(equalToConstant: 23).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 23).isActive = true
             presetButtons.append(button)
             colors.addArrangedSubview(button)
         }
-        addWide(colors, to: stack, height: 36)
+        colors.addArrangedSubview(colorPreview)
+        addWide(colors, to: stack, height: 30)
         advancedToggle = disclosure("精确颜色", action: #selector(toggleAdvanced))
-        addWide(advancedToggle, to: stack, height: 18)
         advancedBody = NSStackView()
         advancedBody.orientation = .vertical
         advancedBody.spacing = 8
@@ -919,7 +1310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             rgbRow.addArrangedSubview(NSTextField(labelWithString: name))
             let field = NSTextField(string: String([rgb.r, rgb.g, rgb.b][index]))
             field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            field.widthAnchor.constraint(equalToConstant: 53).isActive = true
+            field.widthAnchor.constraint(equalToConstant: 43).isActive = true
             field.target = self
             field.action = #selector(applyRGB)
             field.delegate = self
@@ -946,7 +1337,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         colorMessage.textColor = .systemOrange
         addWide(colorMessage, to: advancedBody)
         colorMessage.isHidden = true
-        addWide(advancedBody, to: stack)
         advancedBody.isHidden = true
 
         let widthRow = NSStackView()
@@ -954,6 +1344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         widthRow.addArrangedSubview(NSTextField(labelWithString: "粗细"))
         widthSlider = NSSlider(value: Double(canvas.lineWidth), minValue: 1, maxValue: 12,
                                target: self, action: #selector(changeWidthSlider(_:)))
+        widthSlider.trackFillColor = PaletteButton.accent
         widthSlider.isContinuous = true
         widthSlider.setAccessibilityLabel("画笔粗细，1 到 12 点")
         widthRow.addArrangedSubview(widthSlider)
@@ -970,19 +1361,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let textRow = NSStackView()
         textRow.spacing = 10
         textRow.addArrangedSubview(NSTextField(labelWithString: "文字"))
-        let textColor = NSBox()
-        textColor.boxType = .custom
-        textColor.fillColor = canvas.red
-        textColor.borderWidth = 0
-        textColor.cornerRadius = 4
-        textColor.widthAnchor.constraint(equalToConstant: 8).isActive = true
-        textColor.heightAnchor.constraint(equalToConstant: 8).isActive = true
-        textColor.toolTip = "文字默认红色，画笔调色不影响文字"
-        textRow.addArrangedSubview(textColor)
+        textChip = ColorChipButton(title: "", target: self, action: #selector(openTextPanel))
+        textChip.color = canvas.textInk
+        textChip.isCustom = true
+        textChip.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        textChip.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        textChip.toolTip = "选择文字颜色，适用于输入和粘贴"
+        textChip.setAccessibilityLabel("选择文字颜色")
+        textRow.addArrangedSubview(textChip)
         textRow.addArrangedSubview(NSView())
         let sizes = NSPopUpButton()
-        sizes.addItems(withTitles: ["18 pt", "26 pt", "36 pt", "48 pt", "64 pt"])
-        sizes.selectItem(at: 1)
+        sizes.addItems(withTitles: Self.fontSizes.map { "\(Int($0)) pt" })
+        sizes.selectItem(at: Self.fontSizes.firstIndex(of: canvas.fontSize) ?? 1)
         sizes.target = self
         sizes.action = #selector(changeFont(_:))
         sizes.setAccessibilityLabel("文字字号")
@@ -991,7 +1381,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         addWide(textRow, to: stack, height: 28)
 
         toolsToggle = disclosure("更多工具", action: #selector(toggleTools))
-        addWide(toolsToggle, to: stack, height: 24)
+        addSeparator(to: stack)
+        let disclosures = NSStackView(views: [advancedToggle!, toolsToggle!])
+        disclosures.distribution = .fillEqually
+        disclosures.spacing = 12
+        addWide(disclosures, to: stack, height: 24)
+        addWide(advancedBody, to: stack)
         toolsBody = NSStackView()
         toolsBody.orientation = .vertical
         toolsBody.spacing = 10
@@ -1025,7 +1420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         actions.addItem(withTitle: "•••")
         copyRGBItem = NSMenuItem(title: "复制 RGB", action: #selector(copyRGB), keyEquivalent: "")
         useSampleItem = NSMenuItem(title: "用于画笔", action: #selector(useSampleColor), keyEquivalent: "")
-        for item in [copyRGBItem!, useSampleItem!] { item.target = self; actions.menu?.addItem(item) }
+        let hex = NSMenuItem(title: "复制 HEX", action: #selector(copyHex), keyEquivalent: "")
+        let useText = NSMenuItem(title: "用于文字", action: #selector(useSampleText), keyEquivalent: "")
+        for item in [copyRGBItem!, hex, useSampleItem!, useText] { item.target = self; actions.menu?.addItem(item) }
         actions.menu?.autoenablesItems = false
         copyRGBItem.isEnabled = false
         useSampleItem.isEnabled = false
@@ -1033,25 +1430,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         sampleRow.addArrangedSubview(actions)
         addWide(sampleRow, to: toolsBody, height: 28)
         sampleRow.isHidden = true
+        matchButton = smallButton("框选配对", action: #selector(startColorMatch))
+        matchButton.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: nil)
+        matchButton.imagePosition = .imageLeading
+        matchButton.toolTip = "框选后仅读取一次选区，保留匹配颜色、压暗其余部分；Esc 退出。首次需屏幕读取授权。"
+        matchButton.isHidden = true
+        addWide(matchButton, to: toolsBody, height: 28)
+        matchMessage = NSTextField(wrappingLabelWithString: "")
+        matchMessage.font = .systemFont(ofSize: 11)
+        matchMessage.textColor = .secondaryLabelColor
+        matchMessage.isHidden = true
+        addWide(matchMessage, to: toolsBody)
+        permissionControls = NSStackView()
+        permissionControls.distribution = .fillEqually
+        permissionControls.spacing = 6
+        permissionControls.addArrangedSubview(smallButton("打开设置", action: #selector(openCaptureSettings)))
+        permissionControls.isHidden = true
+        addWide(permissionControls, to: toolsBody, height: 28)
         addWide(toolsBody, to: stack)
         toolsBody.isHidden = true
-        addSeparator(to: stack)
 
-        let footer = NSStackView()
-        footer.distribution = .fillEqually
-        footer.spacing = 6
-        styleUndo = smallButton("撤销", action: #selector(undoDrawing))
-        styleRedo = smallButton("重做", action: #selector(redoDrawing))
-        footer.addArrangedSubview(styleUndo)
-        footer.addArrangedSubview(styleRedo)
-        footer.addArrangedSubview(smallButton("清空", action: #selector(clearDrawing)))
-        addWide(footer, to: stack, height: 28)
         stylePopover = NSPopover()
         stylePopover.appearance = NSAppearance(named: .darkAqua)
         stylePopover.behavior = .transient
         stylePopover.contentViewController = controller
         refreshStyleSize()
         syncColorControls()
+        syncBoardBackgroundControls()
     }
 
     func smallButton(_ title: String, action: Selector) -> NSButton {
@@ -1074,7 +1479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func refreshStyleSize() {
         guard let root = stylePopover?.contentViewController?.view, let styleStack else { return }
         root.layoutSubtreeIfNeeded()
-        let size = NSSize(width: 300, height: styleStack.fittingSize.height + 36)
+        let size = NSSize(width: 264, height: styleStack.fittingSize.height + 24)
         stylePopover.contentSize = size
         root.setFrameSize(size)
         root.layoutSubtreeIfNeeded()
@@ -1082,12 +1487,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func toggleAdvanced() {
         advancedBody.isHidden.toggle()
+        if !advancedBody.isHidden && !toolsBody.isHidden { toggleTools() }
         advancedToggle.title = (advancedBody.isHidden ? "› " : "⌄ ") + "精确颜色"
         refreshStyleSize()
     }
 
     @objc func toggleTools() {
         toolsBody.isHidden.toggle()
+        if !advancedBody.isHidden && !toolsBody.isHidden { toggleAdvanced() }
         toolsToggle.title = (toolsBody.isHidden ? "› " : "⌄ ") + "更多工具"
         refreshStyleSize()
     }
@@ -1107,18 +1514,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         for button in presetButtons { button.selected = RGBValue(button.color) == rgb }
     }
 
-    @objc func openColorPanel() {
+    @objc func openColorPanel() { presentColors(forText: false) }
+    @objc func openTextPanel() { presentColors(forText: true) }
+
+    func presentColors(forText: Bool) {
         stylePopover.performClose(nil)
         let panel = NSColorPanel.shared
-        panel.color = canvas.strokeColor
+        panel.setAction(nil)
+        panel.title = forText ? "文字颜色" : "画笔颜色"
+        panel.color = forText ? canvas.textInk : canvas.strokeColor
         panel.showsAlpha = false
         panel.isContinuous = true
         panel.setTarget(self)
-        panel.setAction(#selector(changeColorPanel(_:)))
+        panel.setAction(forText ? #selector(changeTextPanel(_:)) : #selector(changeColorPanel(_:)))
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isFloatingPanel = true
         panel.level = NSWindow.Level(rawValue: palette.level.rawValue + 1)
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func changeTextPanel(_ sender: NSColorPanel) { setTextInk(sender.color) }
+
+    func setTextInk(_ color: NSColor) {
+        guard let rgb = RGBValue(color) else { return }
+        canvas.textInk = NSColor(srgbRed: CGFloat(rgb.r)/255, green: CGFloat(rgb.g)/255,
+                                 blue: CGFloat(rgb.b)/255, alpha: 1)
+        textChip.color = canvas.textInk
+        styleDefaults.set([rgb.r, rgb.g, rgb.b], forKey: "textRGB")
     }
 
     @objc func changeColorPanel(_ sender: NSColorPanel) { setStrokeColor(sender.color) }
@@ -1147,27 +1569,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func changeWidthSlider(_ sender: NSSlider) {
         canvas.lineWidth = CGFloat(sender.doubleValue.rounded())
+        styleDefaults.set(Int(canvas.lineWidth), forKey: "inkWidth")
         sender.doubleValue = Double(canvas.lineWidth)
         updateButtons()
     }
 
     @objc func showHelp() {
+        guard !isSampling else { return }
         rememberPreviousApplication()
         stylePopover.performClose(nil)
         if helpPanel == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 520),
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
                                 styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
             panel.title = "帮助与快捷键"
             panel.isReleasedWhenClosed = false
             panel.hidesOnDeactivate = true
             panel.appearance = NSAppearance(named: .darkAqua)
-            let view = GlassSurface(frame: NSRect(x: 0, y: 0, width: 360, height: 520))
+            let view = GlassSurface(frame: NSRect(x: 0, y: 0, width: 360, height: 480))
             panel.contentView = view
-            let text = NSTextField(wrappingLabelWithString:
-                "边缘入口展开，点画笔开始批注；收起不删除内容。菜单栏可展开或退出，不占 Dock。\n\nA 画笔 · Q 直线 · W 方形 · T 文字 · V 选择\nZ 贴文字 · C 清空 · X 清空并退出\n⌘Z 撤销 · ⌘⇧Z 重做 · ⌘H 收起 · ⌘/ 帮助\nShift 约束形状 · ⌘↩ 完成文字 · Esc 取消\n\n颜色\n画笔调色不改变旧笔迹或红色文字。精确颜色中可输入 RGB / HEX，回车应用。\n\n直尺\n拖动测量距离。px 为逻辑点 × 屏幕倍率，不是网页 CSS px。\n\n吸色\n系统放大镜，单击后显示 RGB，Esc 取消。结果菜单可复制或用于画笔，悬停看 HEX。无需录屏权限、不保存截图，无移动时的实时 RGB。\n\n仅展开工具条不接管键盘。绘图激活后快捷键生效；输入文字时字母正常输入。")
+            let scroll = NSScrollView(frame: view.bounds)
+            scroll.autoresizingMask = [.width, .height]
+            scroll.hasVerticalScroller = true
+            scroll.drawsBackground = false
+            let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+            text.isEditable = false
+            text.isSelectable = true
+            text.isRichText = false
+            text.drawsBackground = false
+            text.isVerticallyResizable = true
+            text.autoresizingMask = [.width]
+            text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            text.textContainerInset = NSSize(width: 16, height: 16)
+            text.textContainer?.widthTracksTextView = true
+            text.string = "拖动工具条顶部移动位置；悬停图标查看名称与快捷键。收起保留内容，菜单栏可展开或退出。\n\nV 选择 · A 画笔 · Q 直线 · E 箭头\nW 方形 · N 编号 · T 文字 · S 聚光框\nZ 贴文字 · C 清空 · X 清空并退出\n⌘Z 撤销 · ⌘⇧Z 重做 · ⌘H 收起 · ⌘/ 帮助\nShift 约束形状 · ⌘↩ 完成文字 · Esc 取消\n\n箭头与编号\nE 拖动绘制箭头，Shift 约束角度。N 单击依次放置编号；撤销后自动补号，清空后从 1 开始。颜色随画笔，大小随字号。\n\n聚光框\nS 拖动框选，周围压暗；V 操作下方页面，聚光保留。Esc 或 C 关闭聚光，收起时隐藏、展开恢复。无需读取屏幕，框内画面实时显示。聚光不计入笔迹撤销历史。\n\n颜色\n点击文字旁的色块单独调色，适用于输入和粘贴。已有批注保持原色。精确颜色中可输入 RGB / HEX，回车应用。\n\n直尺\n拖动测量距离。px 为逻辑点 × 屏幕倍率，不是网页 CSS px。\n\n吸色\n系统放大镜，单击后显示 RGB，Esc 取消。结果菜单可复制 RGB、HEX 或用于画笔及文字，悬停看 HEX。普通吸色无需录屏权限。\n\n框选配对（macOS 15.2+）\n吸色后框选，匹配颜色保留亮度，其余压暗。需屏幕读取授权，仅读取一次选区，不保存、不上传。容差仅重算快照；Esc、右键、关闭或切换应用结束高亮。\n\n仅展开工具条不接管键盘。绘图激活后快捷键生效；输入文字时字母正常输入。"
+            text.string = "画笔模式\n样式面板中选择永久 / 临时画笔。临时轨迹逐段淡出，每段最多停留 5 秒；Esc 或 C 清除，不进入撤销记录。仅自由画笔受影响。\n\n" + text.string
             text.font = .systemFont(ofSize: 12)
-            text.frame = NSRect(x: 20, y: 18, width: 320, height: 484)
-            view.addSubview(text)
+            text.textColor = .labelColor
+            scroll.documentView = text
+            view.addSubview(scroll)
             helpPanel = panel
         }
         helpPanel.level = NSWindow.Level(rawValue: palette.level.rawValue + 1)
@@ -1180,6 +1619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard let rgb = RGBValue(color) else { return }
         canvas.strokeColor = NSColor(srgbRed: CGFloat(rgb.r) / 255, green: CGFloat(rgb.g) / 255,
                                     blue: CGFloat(rgb.b) / 255, alpha: 1)
+        styleDefaults.set([rgb.r, rgb.g, rgb.b], forKey: "inkRGB")
         for (field, value) in zip(strokeRGBFields, [rgb.r, rgb.g, rgb.b]) { field.stringValue = String(value) }
         colorMessage.stringValue = ""
         colorMessage.isHidden = true
@@ -1218,16 +1658,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         sampleResult.stringValue = rgb.text
         sampleResult.toolTip = rgb.hex
         sampleRow.isHidden = false
+        matchButton.isHidden = false
+        matchMessage.isHidden = true
+        permissionControls.isHidden = true
         copyRGBItem.isEnabled = true
         useSampleItem.isEnabled = true
         refreshStyleSize()
         return true
     }
 
+    @objc func copyHex() {
+        guard let rgb = sampledRGB else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(rgb.hex, forType: .string)
+    }
+
     @objc func copyRGB() {
         guard let rgb = sampledRGB else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(rgb.text, forType: .string)
+    }
+
+    @objc func useSampleText() {
+        if let sampledColor { setTextInk(sampledColor) }
     }
 
     @objc func useSampleColor() {
@@ -1243,9 +1696,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    func showMatchMessage(_ message: String) {
+        matchMessage.stringValue = message
+        matchMessage.isHidden = false
+        refreshStyleSize()
+    }
+
+    @objc func openCaptureSettings() {
+        guard !isSampling else { return }
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+
+    @objc func startColorMatch() {
+        guard !isSampling, let rgb = sampledRGB else { return }
+        guard #available(macOS 15.2, *) else {
+            showMatchMessage("区域配对需要 macOS 15.2 或更新版本。"); return
+        }
+        matchMessage.isHidden = true
+        permissionControls.isHidden = true
+        let wasVisible = prepareSampling()
+        edgePanel?.orderOut(nil)
+        regionMatch.begin(target: rgb) { [weak self] error in
+            guard let self else { return }
+            self.restoreAfterSampling(nil, canvasWasVisible: wasVisible)
+            if let error {
+                self.permissionControls.isHidden = !self.regionMatch.captureDenied
+                self.showMatchMessage(error)
+            }
+        }
+    }
+
     func prepareSampling() -> Bool {
         canvas.commitText()
+        canvas.finishTemporaryStroke()
         canvas.draft = nil
+        canvas.cancelSpotlightDrag()
         canvas.measuring = false
         let canvasWasVisible = drawingWindow.isVisible
         isSampling = true
@@ -1261,6 +1746,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         isSampling = false
         recordSample(color)
         toolsBody.isHidden = false
+        advancedBody.isHidden = true
+        advancedToggle.title = "› 精确颜色"
         toolsToggle.title = "⌄ 更多工具"
         guard !isCollapsed else { updateEdgeEntry(); return }
         if NSApp.isActive {
@@ -1296,16 +1783,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         stylePopover.show(relativeTo: styleButton.bounds, of: styleButton, preferredEdge: .maxX)
     }
 
+    private var statusReset: DispatchWorkItem?
     func showStatus(_ message: String) {
+        statusReset?.cancel()
         status.toolTip = message
-        if message.contains("剪贴板没有") { status.stringValue = "剪贴板无文字" }
-        else if message.contains("已粘贴") { status.stringValue = "已贴文字 · ⌘Z 撤销" }
-        else if message.contains("已清空") { status.stringValue = "已清空 · ⌘Z 撤销" }
-        else if message.contains("输入中") { status.stringValue = "输入中 · ⌘↩ 完成" }
+        if message.contains("剪贴板没有") { status.stringValue = "无文字" }
+        else if message.contains("已粘贴") { status.stringValue = "已贴文字" }
+        else if message.contains("已清空") { status.stringValue = "已清空" }
+        else if message.contains("输入中") { status.stringValue = "输入中" }
         else {
-            status.stringValue = interactingWithDesktop ? "可操作下方应用" :
-                "\(canvas.whiteboard ? "白板" : "透明") · \(canvas.tool == .pointer ? "选择" : canvas.tool.title)"
+            status.stringValue = shortToolStatus
+            return
         }
+        let reset = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.status.stringValue = self.shortToolStatus
+            self.status.toolTip = self.shortToolStatus
+        }
+        statusReset = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: reset)
+    }
+
+    var shortToolStatus: String {
+        if canvas.tool == .pen && canvas.penMode == .temporary { return "临时笔" }
+        if canvas.tool == .pointer { return "选择" }
+        if canvas.tool == .number { return "编号 \(canvas.nextNumber)" }
+        if canvas.tool == .ruler { return "直尺" }
+        return canvas.tool.title
     }
 
     func addWide(_ view: NSView, to stack: NSStackView, height: CGFloat? = nil) {
@@ -1314,16 +1818,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if let height { view.heightAnchor.constraint(equalToConstant: height).isActive = true }
     }
 
-    func focusCanvas() {
+    func focusCanvas(keepKeyboard: Bool = false) {
         guard !isSampling else { return }
         rememberPreviousApplication()
         isCollapsed = false
         updateEdgeEntry()
         if canvas.tool == .pointer && !canvas.whiteboard {
-            setDesktopInteraction(true)
-            return
+            if !keepKeyboard { setDesktopInteraction(true); return }
+            interactingWithDesktop = true
+            drawingWindow.ignoresMouseEvents = true
+        } else {
+            setDesktopInteraction(false)
         }
-        setDesktopInteraction(false)
         NSApp.activate(ignoringOtherApps: true)
         drawingWindow.makeKeyAndOrderFront(nil)
         drawingWindow.makeFirstResponder(canvas)
@@ -1331,20 +1837,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func updateButtons() {
+        syncBoardBackgroundControls()
+        penModePicker?.selectedSegment = canvas.penMode == .permanent ? 0 : 1
         for b in toolButtons {
             b.state = b.tag == canvas.tool.rawValue ? .on : .off
+            if b.tag == Tool.number.rawValue {
+                b.toolTip = "编号（N）：单击放置 \(canvas.nextNumber)；撤销后自动补号，清空后从 1 开始"
+            }
+            if b.tag == Tool.pen.rawValue {
+                b.toolTip = "\(canvas.penMode.title)（A）" + (canvas.penMode == .temporary ? "：轨迹逐段淡出，最多停留 5 秒" : "：笔迹保留至清空或退出")
+                b.setAccessibilityLabel("\(canvas.penMode.title) A")
+            }
             b.needsDisplay = true
         }
+        status?.stringValue = shortToolStatus
         undoButton?.isEnabled = !canvas.undoSteps.isEmpty
         redoButton?.isEnabled = !canvas.redoSteps.isEmpty
-        styleUndo?.isEnabled = !canvas.undoSteps.isEmpty
-        styleRedo?.isEnabled = !canvas.redoSteps.isEmpty
         widthSlider?.doubleValue = Double(canvas.lineWidth)
         widthValue?.stringValue = "\(Int(canvas.lineWidth))"
         strokePreview?.width = canvas.lineWidth
-        styleButton?.toolTip = "样式和工具：颜色、线宽 \(Int(canvas.lineWidth)) pt、字号 \(Int(canvas.fontSize)) pt、像素直尺、RGB 取色"
-        styleButton?.setAccessibilityLabel("样式和工具：颜色、线宽、字号、像素直尺、RGB 取色")
-        styleButton?.needsDisplay = true
+        styleButton?.toolTip = "样式和工具：白板 / 黑板、颜色、线宽 \(Int(canvas.lineWidth)) pt、字号 \(Int(canvas.fontSize)) pt、像素直尺、RGB 取色"
+        styleButton?.setAccessibilityLabel("样式和工具：白板 / 黑板、颜色、线宽、字号、像素直尺、RGB 取色")
+        styleButton?.ink = canvas.strokeColor
     }
 
     func select(_ tool: Tool) {
@@ -1359,10 +1873,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func changeTool(_ sender: NSButton) { select(Tool(rawValue: sender.tag)!) }
+    func loadBoardBackground() {
+        canvas.boardBackground = BoardBackground(rawValue: styleDefaults.string(forKey: "boardBackground") ?? "") ?? .white
+    }
+
+    func syncBoardBackgroundControls() {
+        let background = canvas.boardBackground
+        mode?.setLabel(background.shortTitle, forSegment: 0)
+        mode?.setAccessibilityLabel("画布模式：\(background.title)或透明")
+        mode?.toolTip = "\(background.title)：\(background == .white ? "白色" : "黑色")背景；透明：在桌面上批注，选择 V 可操作其他应用。"
+        boardBackgroundPicker?.selectItem(at: background == .white ? 0 : 1)
+    }
+
+    @objc func changeBoardBackground(_ sender: NSPopUpButton) {
+        guard BoardBackground.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        canvas.boardBackground = BoardBackground.allCases[sender.indexOfSelectedItem]
+        styleDefaults.set(canvas.boardBackground.rawValue, forKey: "boardBackground")
+        updateButtons()
+    }
+
+    @objc func changePenMode(_ sender: NSSegmentedControl) {
+        guard PenMode.allCases.indices.contains(sender.selectedSegment) else { return }
+        canvas.penMode = PenMode.allCases[sender.selectedSegment]
+        styleDefaults.set(canvas.penMode.rawValue, forKey: "penMode")
+        updateButtons()
+    }
+
     @objc func changeMode() {
         canvas.commitText()
         canvas.whiteboard = mode.selectedSegment == 0
-        showStatus(canvas.whiteboard ? "白色画布" : "透明画布")
+        showStatus(canvas.whiteboard ? canvas.boardBackground.title : "透明画布")
         if canvas.whiteboard { focusCanvas() }
         else { setDesktopInteraction(true) }
     }
@@ -1404,19 +1944,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     @objc func changeFont(_ sender: NSPopUpButton) {
         canvas.commitText()
-        canvas.fontSize = [18, 26, 36, 48, 64][sender.indexOfSelectedItem]
+        guard Self.fontSizes.indices.contains(sender.indexOfSelectedItem) else { return }
+        canvas.fontSize = Self.fontSizes[sender.indexOfSelectedItem]
+        styleDefaults.set(Int(canvas.fontSize), forKey: "textSize")
         updateButtons()
         if !stylePopover.isShown { focusCanvas() }
     }
     @objc func undoDrawing() { canvas.undoAction(); focusCanvas() }
     @objc func redoDrawing() { canvas.redoAction(); focusCanvas() }
     @objc func clearDrawing() {
-        canvas.clear()
-        select(.pointer)
-        showStatus("已清空 · 选择模式 · ⌘Z 可撤销")
+        if stylePopover.isShown { stylePopover.performClose(nil) }
+        let undoable = canvas.clear()
+        updateButtons()
+        focusCanvas(keepKeyboard: true)
+        showStatus(undoable ? "已清空 · ⌘Z 可撤销" : "已清空")
     }
     @objc func pasteText() { canvas.commitText(); canvas.pasteText(); focusCanvas() }
     @objc func exitApp() {
+        regionMatch.finish(notify: false)
+        canvas.clearTemporaryInk()
         isCollapsed = true
         canvas.cancelText()
         canvas.marks.removeAll()
@@ -1430,22 +1976,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         NSApp.terminate(nil)
     }
     @objc func showAbout() {
+        guard !isSampling else { return }
         rememberPreviousApplication()
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "简笔白板",
             .applicationVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            .credits: NSAttributedString(string: "画笔 · 直线 · 方形 · 红色等宽文字\nZ 粘贴文字，C 清空，X 清空并退出。\n本地运行，无联网、录屏或辅助功能权限要求。\n吸色使用系统放大镜，仅返回选定颜色，不保存截图。")
+            .credits: NSAttributedString(string: "画笔 · 箭头 · 编号 · 聚光框 · 等宽文字\nZ 粘贴文字，C 清空，X 清空并退出。\n本地运行，不联网，不要求辅助功能权限。\n原生吸色与聚光框无需录屏权限；区域配对需授权，仅读取一次选区，不保存、不上传。")
         ])
     }
 
     func handleKey(_ event: NSEvent) -> NSEvent? {
+        routeKey(event, window: NSApp.keyWindow)
+    }
+
+    func routeKey(_ event: NSEvent, window: NSWindow?) -> NSEvent? {
         guard !isSampling, !isCollapsed else { return event }
-        guard NSApp.keyWindow === drawingWindow || NSApp.keyWindow === palette else { return event }
+        guard window === drawingWindow || window === palette else { return event }
         // Text responders retain normal letters, cut/paste, undo, and IME composition.
-        if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+        if window?.firstResponder is NSTextView { return event }
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if mods.contains(.command) {
+            if mods.contains(.option) || mods.contains(.control) { return event }
             if event.keyCode == 6 { // ANSI Z, independent of the current input method.
                 mods.contains(.shift) ? canvas.redoAction() : canvas.undoAction()
                 return nil
@@ -1463,9 +2015,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case 0: select(.pen); return nil // A
         case 12: select(.line); return nil // Q
         case 13: select(.rectangle); return nil // W
+        case 14: select(.arrow); return nil // E
+        case 45: select(.number); return nil // N
+        case 1: select(.spotlight); return nil // S
         case 17: select(.text); return nil
         case 9: select(.pointer); return nil
-        case 53: canvas.draft = nil; canvas.clearMeasurement(); canvas.needsDisplay = true; return nil
+        case 53:
+            if canvas.draft == nil && canvas.spotlight == nil && canvas.measurement == nil &&
+                !canvas.temporaryStrokeActive && canvas.temporaryInk?.hasInk != true {
+                select(.pointer)
+                return nil
+            }
+            canvas.draft = nil
+            canvas.clearTemporaryInk()
+            canvas.clearMeasurement()
+            canvas.clearSpotlight()
+            updateButtons()
+            return nil
         default: return event
         }
     }
@@ -1474,6 +2040,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard !isSampling, !isCollapsed else { return }
         // Switching apps restores normal desktop interaction without losing drawings.
         canvas.draft = nil
+        canvas.finishTemporaryStroke()
+        canvas.cancelSpotlightDrag()
         canvas.measuring = false
         if !canvas.whiteboard {
             // Leaving drawing mode must never leave an invisible click-blocking layer.
@@ -1496,21 +2064,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         drawingWindow.makeFirstResponder(canvas.editor ?? canvas)
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if regionMatch.active { regionMatch.resume(); return true }
         if isSampling { return true }
         expand()
         return true
     }
     @objc func screenChanged() {
+        if regionMatch.active { regionMatch.finish() }
         if isSampling { return }
         guard let screen = drawingWindow.screen ?? NSScreen.main else { return }
         drawingWindow.setFrame(screen.visibleFrame, display: true)
-        palette.setFrameTopLeftPoint(NSPoint(x: screen.visibleFrame.minX + 20, y: screen.visibleFrame.maxY - 24))
-        edgePanel?.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX + 3, y: screen.visibleFrame.midY - 26))
+        placePalette(in: screen.visibleFrame)
+        edgePanel?.setFrameOrigin(edgeEntryOrigin(visibleFrame: screen.visibleFrame))
         canvas.clearMeasurement()
+        canvas.clearSpotlight()
+        canvas.clearTemporaryInk()
         keepPaletteVisible()
         updateEdgeEntry()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        regionMatch.finish(notify: false)
+        canvas?.clearTemporaryInk()
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
     }
 }
